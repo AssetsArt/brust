@@ -120,8 +120,12 @@ export default function ReactCoverage({ reference, summary, groups }: ReactCover
       <p>
         A list is <code>items.map(callback)</code> or <code>Array.from(items, callback)</code>, where the callback returns JSX with a <code>key</code>. The item may be a name or a flat
         pattern, <code>{'({ id, name: label }) =>'}</code> or <code>{'([key, , value]) =>'}</code>; the index, when there is one, is a name. The body may be one expression, or a block of{' '}
-        <code>const name = value;</code> and <code>if (cond) return null;</code> statements before one <code>return &lt;li …/&gt;</code>. A row const may read the item, the index, props,
-        state, the consts above it and helper functions.
+        <code>const name = value;</code>, <code>if (cond) return &lt;li …/&gt;;</code> and <code>if (cond) return null;</code> statements before one last{' '}
+        <code>return &lt;li …/&gt;</code> (or <code>return null</code>). A row const may read the item, the index, props, state, the consts above it and helper functions.
+      </p>
+      <p>
+        A list may sit under a condition: <code>{'{items && items.map(…)}'}</code>, <code>{'{open ? items.map(…) : null}'}</code>, and <code>{'{path.items?.map(…)}'}</code> when what is
+        left of <code>?.map</code> is a plain path (<code>a.b.c</code>). A longer optional chain (<code>a?.items.map(…)</code>) stays a React island.
       </p>
       <p>
         brust does not keep a row const as a variable: each place that reads it reads its value. React computes the value once per row, brust where it is read, so a const read twice calls
@@ -130,8 +134,16 @@ export default function ReactCoverage({ reference, summary, groups }: ReactCover
       <p>
         Four kinds of callback stay a React island, and the build names them <code>list-shape</code> with the reason: an item pattern with a default value, a nested pattern, a rest
         element or a computed key, or a pattern as the index; a row binding that is <code>let</code>, <code>var</code> or a pattern, or a const that holds JSX or calls a hook; an
-        early return other than <code>return null</code>; and a row const read where a nested list or a function declares a name its value reads (rename that inner name).{' '}
-        <code>items?.map(…)</code> stays an island too.
+        early return that has an <code>else</code> or returns a value that is not JSX or <code>null</code>; and a row const read where a nested list or a function declares a name
+        its value reads (rename that inner name).
+      </p>
+      {/* source: crates/brust-compiler/src/analyze/jsx.rs (is_markup, markup_const); crates/brust-compiler/tests/markup_shapes.rs. */}
+      <p>
+        The arms of a child condition may be conditions themselves: <code>{'{icon ?? (item.logo ? <img …/> : <Icon …/>)}'}</code>,{' '}
+        <code>{'{a ? a : b ? <X/> : <Y/>}'}</code>. A <code>const</code> of the component body that holds JSX (<code>{'const content = <>…</>'}</code>, a condition or a list of JSX)
+        and is read only as a child (<code>{'{content}'}</code>, also in several places or as an arm of a child condition) is read where it is read: brust lowers the markup once per
+        read. A const that holds JSX and is also passed as a prop, tested, or put in an array keeps the component a React island (<code>jsx-const-child</code>), as does a read
+        inside a list whose item hides a name the JSX reads.
       </p>
 
       <h2 id="body-and-hooks">Component body and custom hooks</h2>

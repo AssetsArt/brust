@@ -1430,7 +1430,7 @@ fn plain_object(
         if !matches!(p.kind, js_ast::G::PropertyKind::Normal)
             || p.flags.contains(js_ast::flags::Property::IsComputed)
             // N1: `__proto__: x` in a literal sets the prototype, it is not an entry
-            || k.slice8() == b"__proto__"
+            || estring(k) == "__proto__"
             || !plain_read(v, names)
         {
             return None;
@@ -1486,7 +1486,7 @@ fn spread_parts(r: &mut Reader<'_, '_>, o: js_ast::Expr) -> Option<Vec<Spread>> 
         };
         if !matches!(p.kind, js_ast::G::PropertyKind::Normal)
             || p.flags.contains(js_ast::flags::Property::IsComputed)
-            || k.slice8() == b"__proto__"
+            || estring(k) == "__proto__"
         {
             return None;
         }
@@ -1981,15 +1981,201 @@ pub fn is_jsx(e: &js_ast::Expr) -> bool {
     jsx_call(e).is_some()
 }
 
+/// F623: an expression `read_child` reads as nodes, not as one printed value: an element, a body const that holds
+/// markup (`markup_const`), a `?:` with such an arm, an `&&` / `??` / `||` whose right side is one (`??` / `||` over a
+/// side-effect-free left, read twice), or a list call whose callback holds JSX. The arms themselves go through
+/// `read_child` again, so the forms nest (`icon ?? (c ? <a/> : <b/>)`, `xs && xs.map(…)`).
+pub fn is_markup(r: &Reader<'_, '_>, e: &js_ast::Expr) -> bool {
+    match &e.data {
+        E::ECall(c) if c.was_jsx_element => true,
+        E::ECall(c) => jsx_list_call(c),
+        E::EIdentifier(id) => r.names.markup_const(id.ref_).is_some(),
+        E::EIf(i) => is_markup(r, &i.yes) || is_markup(r, &i.no),
+        E::EBinary(b) if b.op == OpCode::BinLogicalAnd => is_markup(r, &b.right),
+        E::EBinary(b) if matches!(b.op, OpCode::BinNullishCoalescing | OpCode::BinLogicalOr) => {
+            is_markup(r, &b.right) && pure_path(&b.left)
+        }
+        _ => false,
+    }
+}
+
+/// F623: `const name = <markup>` in a component body whose every read is a child position (`{name}`, or an arm of a
+/// child condition): each read is then read as the initializer where it stands, and the const is not a value of the
+/// component (no derived value, nothing in the chunk). `None` keeps the const what it was: an initializer that calls a
+/// hook, no read at all, or any read that is not a child position (a prop, a test, an argument, a handler).
+pub(crate) fn markup_const(
+    r: &Reader<'_, '_>,
+    name: js_ast::Ref,
+    init: &js_ast::Expr,
+    later: &[js_ast::Stmt],
+) -> Option<crate::analyze::names::MarkupConst> {
+    if !is_markup(r, init) {
+        return None;
+    }
+    let mut iw = crate::analyze::expr::Walk::default();
+    iw.expr(init);
+    if calls_hook(r, &iw) {
+        return None;
+    }
+    let mut w = crate::analyze::expr::Walk::default();
+    w.stmts(later);
+    let mut child: Vec<i32> = Vec::new();
+    for c in &w.calls {
+        let E::ECall(call) = &c.data else { continue };
+        if !call.was_jsx_element {
+            continue;
+        }
+        let many = matches!(&call.target.data,
+            E::EImportIdentifier(id) if r.names.name(id.ref_).starts_with("jsxs"));
+        let Some(E::EObject(props)) = call.args.get(1).map(|p| &p.data) else {
+            continue;
+        };
+        for p in props.properties.iter() {
+            let (Some(key), Some(value)) = (&p.key, &p.value) else {
+                continue;
+            };
+            // the parser's own `children` key sits at the element's location (an attribute has its own)
+            let E::EString(k) = &key.data else { continue };
+            if estring(k) != "children" || key.loc.start != c.loc.start {
+                continue;
+            }
+            match (&value.data, many) {
+                (E::EArray(a), true) => a.items.iter().for_each(|i| child_reads(i, &mut child)),
+                _ => child_reads(value, &mut child),
+            }
+        }
+    }
+    let reads: Vec<i32> = w
+        .used_at
+        .iter()
+        .filter(|(u, _)| r.names.same(*u, name))
+        .map(|(_, at)| *at)
+        .collect();
+    if reads.is_empty() || reads.iter().any(|at| !child.contains(at)) {
+        return None;
+    }
+    let mut names: Vec<String> = iw.used.iter().map(|u| r.names.name(*u)).collect();
+    names.sort();
+    names.dedup();
+    Some(crate::analyze::names::MarkupConst {
+        name: r.names.name(name),
+        init: *init,
+        loc: loc_of(init),
+        reads,
+        names,
+        inlined: Default::default(),
+    })
+}
+
+/// The identifiers of a child expression that `read_child` reaches as children themselves: the child, the arms of a
+/// `?:`, the right side of `&&` / `??` / `||`.
+fn child_reads(e: &js_ast::Expr, out: &mut Vec<i32>) {
+    match &e.data {
+        E::EIdentifier(_) => out.push(e.loc.start),
+        E::EIf(i) => {
+            child_reads(&i.yes, out);
+            child_reads(&i.no, out);
+        }
+        E::EBinary(b)
+            if matches!(
+                b.op,
+                OpCode::BinLogicalAnd | OpCode::BinNullishCoalescing | OpCode::BinLogicalOr
+            ) =>
+        {
+            child_reads(&b.right, out)
+        }
+        _ => {}
+    }
+}
+
+/// The initializer of the markup const read at `e`, recorded as read in place. `None` when a list or a render prop
+/// around the read declares a name the initializer reads (it would read that one instead): the read stays a value,
+/// which the component refuses at its end.
+fn markup_const_read(r: &Reader<'_, '_>, e: &js_ast::Expr) -> Option<js_ast::Expr> {
+    let E::EIdentifier(id) = &e.data else {
+        return None;
+    };
+    let c = r.names.markup_const(id.ref_)?;
+    if c.names.iter().any(|n| r.loop_scope.contains(n)) {
+        return None;
+    }
+    c.inlined.borrow_mut().push(e.loc.start);
+    Some(c.init)
+}
+
+/// A call of `use` or `useX` among the calls of `w`.
+fn calls_hook(r: &Reader<'_, '_>, w: &crate::analyze::expr::Walk) -> bool {
+    let hook = |n: &[u8]| {
+        n == b"use" || (n.starts_with(b"use") && n.get(3).is_some_and(u8::is_ascii_uppercase))
+    };
+    w.calls.iter().any(|c| match &c.data {
+        E::ECall(c) => match &c.target.data {
+            E::EIdentifier(id) => hook(r.names.name(id.ref_).as_bytes()),
+            E::EImportIdentifier(id) => hook(r.names.name(id.ref_).as_bytes()),
+            E::EDot(d) => hook(d.name.slice()),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// `xs.map(cb)` / `xs?.map(cb)` / `Array.from(xs, cb)` whose arrow callback holds JSX: what `read_list` reads (or
+/// refuses by name).
+fn jsx_list_call(call: &js_ast::E::Call) -> bool {
+    let E::EDot(dot) = &call.target.data else {
+        return false;
+    };
+    let cb = match (dot.name.slice(), call.args.len()) {
+        (b"map", 1) => &call.args[0],
+        (b"from", 2) => &call.args[1],
+        _ => return false,
+    };
+    let E::EArrow(arrow) = &cb.data else {
+        return false;
+    };
+    let mut w = crate::analyze::expr::Walk::default();
+    w.stmts(arrow.body.stmts.slice());
+    w.calls
+        .iter()
+        .any(|c| matches!(&c.data, E::ECall(c) if c.was_jsx_element))
+}
+
+/// `(a ?? undefined) !== undefined`: the template's nullish read treats a missing prop, `null` and `undefined` alike (a
+/// bare `a != null` would not see a missing prop).
+fn not_nullish(left: &RawExpr) -> Expr {
+    let undef = |loc| RawExpr {
+        loc,
+        kind: RawKind::Lit(crate::ir::Literal::Undefined),
+    };
+    Expr::Raw(RawExpr {
+        loc: left.loc,
+        kind: RawKind::Binary {
+            op: crate::ir::BinOp::StrictNe,
+            left: Box::new(RawExpr {
+                loc: left.loc,
+                kind: RawKind::Binary {
+                    op: crate::ir::BinOp::Nullish,
+                    left: Box::new(left.clone()),
+                    right: Box::new(undef(left.loc)),
+                },
+            }),
+            right: Box::new(undef(left.loc)),
+        },
+    })
+}
+
 fn read_child(r: &mut Reader<'_, '_>, e: &js_ast::Expr, out: &mut Vec<Node>) {
     match &e.data {
         E::EString(s) => out.push(Node::Text(estring(s))),
         E::ENull(_) | E::EUndefined(_) | E::EBoolean(_) => {}
         E::ECall(c) if c.was_jsx_element => out.push(read_element(r, e, false)),
+        // F623: a body const that holds markup is read as its initializer, here.
+        E::EIdentifier(_) if let Some(init) = markup_const_read(r, e) => read_child(r, &init, out),
         // F384: `cond && children` too (Radix CollapsibleContentImpl's `{isOpen && children}`): the `children` slot under
         // the condition, read as markup like `{children}` itself.
         E::EBinary(b)
-            if b.op == OpCode::BinLogicalAnd && (is_jsx(&b.right) || is_children(r, &b.right)) =>
+            if b.op == OpCode::BinLogicalAnd
+                && (is_markup(r, &b.right) || is_children(r, &b.right)) =>
         {
             let left = r.expr(&b.left);
             let mut then = Vec::new();
@@ -2013,34 +2199,14 @@ fn read_child(r: &mut Reader<'_, '_>, e: &js_ast::Expr, out: &mut Vec<Node>) {
         // `a` is read twice (the test and the slot), so only a side-effect-free path qualifies.
         E::EBinary(b)
             if matches!(b.op, OpCode::BinNullishCoalescing | OpCode::BinLogicalOr)
-                && is_jsx(&b.right)
+                && is_markup(r, &b.right)
                 && pure_path(&b.left) =>
         {
             let left = r.expr(&b.left);
             let cond = if b.op == OpCode::BinLogicalOr {
                 Expr::Raw(left.clone())
             } else {
-                // `(a ?? undefined) !== undefined`: the template's nullish read treats a missing
-                // prop, `null` and `undefined` alike (a bare `a != null` would not see a missing prop).
-                let undef = |loc| RawExpr {
-                    loc,
-                    kind: RawKind::Lit(crate::ir::Literal::Undefined),
-                };
-                Expr::Raw(RawExpr {
-                    loc: left.loc,
-                    kind: RawKind::Binary {
-                        op: crate::ir::BinOp::StrictNe,
-                        left: Box::new(RawExpr {
-                            loc: left.loc,
-                            kind: RawKind::Binary {
-                                op: crate::ir::BinOp::Nullish,
-                                left: Box::new(left.clone()),
-                                right: Box::new(undef(left.loc)),
-                            },
-                        }),
-                        right: Box::new(undef(left.loc)),
-                    },
-                })
+                not_nullish(&left)
             };
             let mut else_ = Vec::new();
             read_child(r, &b.right, &mut else_);
@@ -2059,8 +2225,8 @@ fn read_child(r: &mut Reader<'_, '_>, e: &js_ast::Expr, out: &mut Vec<Node>) {
         }
         // F384: `cond ? children : <X/> | null` (either arm) too.
         E::EIf(i)
-            if is_jsx(&i.yes)
-                || is_jsx(&i.no)
+            if is_markup(r, &i.yes)
+                || is_markup(r, &i.no)
                 || (is_children(r, &i.yes) && is_nothing(&i.no))
                 || (is_children(r, &i.no) && is_nothing(&i.yes)) =>
         {
@@ -2123,11 +2289,19 @@ fn read_list(r: &mut Reader<'_, '_>, e: &js_ast::Expr, call: &js_ast::E::Call) -
         ));
         None
     };
-    if dot.optional_chain.is_some() {
+    // F623: `a?.map(cb)` over a side-effect-free path (read twice) is the list under `a` not being nullish. A chain
+    // that goes on past a `?.` further left (`a?.b.map(cb)`) is not that shape.
+    let guarded = dot.optional_chain.is_some();
+    if guarded
+        && !(matches!(dot.optional_chain, Some(js_ast::OptionalChain::Start))
+            && plain_path(&dot.target))
+    {
         return match &call.args.first().map(|a| &a.data) {
-            Some(E::EArrow(arrow)) if is_map => {
-                shape(r, "`?.map` over a possibly missing list", arrow)
-            }
+            Some(E::EArrow(arrow)) if is_map => shape(
+                r,
+                "an optional `.map` that is not `path?.map(…)` over a plain path (a longer chain such as `a?.b.map(…)`, or a call)",
+                arrow,
+            ),
             _ => None,
         };
     }
@@ -2179,13 +2353,21 @@ fn read_list(r: &mut Reader<'_, '_>, e: &js_ast::Expr, call: &js_ast::E::Call) -
         },
     };
     // F562 D3 / D5: `const name = value;` and `if (cond) return null;` statements, then one `return <jsx>`.
+    // F623: an early return may hold a row too (`if (cond) return <jsx/>;`), and the last `return` may then be `null`.
     let stmts = arrow.body.stmts.slice();
     let Some((last, prefix)) = stmts.split_last() else {
         return shape(r, "a `.map` callback returns nothing", arrow);
     };
+    let early_row = prefix.iter().any(|st| match &st.data {
+        S::SIf(i) => matches!(early_return(i), Some(Some(_))),
+        _ => false,
+    });
+    // `None`: the last statement returns nothing (the rows are the early returns).
     let body_expr = match &last.data {
         S::SReturn(ret) => match ret.value {
-            Some(v) if is_list_body(&v) => v,
+            Some(v) if is_list_body(&v) => Some(v),
+            Some(v) if early_row && is_nothing(&v) => None,
+            None if early_row => None,
             // a single `return <not jsx>` is a plain slot (a `.map` over data)
             _ if prefix.is_empty() => return None,
             _ => {
@@ -2226,6 +2408,7 @@ fn read_list(r: &mut Reader<'_, '_>, e: &js_ast::Expr, call: &js_ast::E::Call) -
         );
     }
     let first = r.expr(src_expr);
+    let guard_source = first.clone();
     let source = Expr::Raw(match (from_callee, &first.kind) {
         (Some(callee), RawKind::Object(_)) => RawExpr {
             loc: first.loc,
@@ -2285,8 +2468,8 @@ fn read_list(r: &mut Reader<'_, '_>, e: &js_ast::Expr, call: &js_ast::E::Call) -
             depth,
         );
     }
-    // D5: each early `return null` condition, read where it stands.
-    let mut early: Vec<RawExpr> = Vec::new();
+    // D5: each early return, read where it stands: its condition, and the row it returns (key, nodes) when it is one.
+    let mut early: Vec<(RawExpr, Option<RawExpr>, Vec<Node>)> = Vec::new();
     for st in prefix {
         match &st.data {
             S::SLocal(l) => {
@@ -2314,32 +2497,43 @@ fn read_list(r: &mut Reader<'_, '_>, e: &js_ast::Expr, call: &js_ast::E::Call) -
                 );
                 bound.push(id.r#ref);
             }
-            S::SIf(i) => early.push(r.expr(&i.test)),
+            S::SIf(i) => {
+                let cond = r.expr(&i.test);
+                let (key, row) = match early_return(i) {
+                    Some(Some(v)) => (list_arm_key(r, &v), read_list_arms(r, &v)),
+                    _ => (None, Vec::new()),
+                };
+                early.push((cond, key, row));
+            }
             _ => {}
         }
     }
-    let mut key = list_arm_key(r, &body_expr).unwrap_or(RawExpr {
-        loc: loc_of(&body_expr),
+    let undefined = |loc| RawExpr {
+        loc,
         kind: RawKind::Lit(crate::ir::Literal::Undefined),
-    });
-    let mut body = read_list_arms(r, &body_expr);
-    // `if (c) return null; … return <jsx>` is `c ? null : <jsx>` (the conditional-arm form), innermost last.
-    for cond in early.into_iter().rev() {
+    };
+    let (mut key, mut body) = match &body_expr {
+        Some(v) => (
+            list_arm_key(r, v).unwrap_or(undefined(loc_of(v))),
+            read_list_arms(r, v),
+        ),
+        None => (undefined(loc_of(e)), Vec::new()),
+    };
+    // `if (c) return A; … return B` is `c ? A : B` (the conditional-arm form, `null` an empty arm), innermost last.
+    for (cond, row_key, then) in early.into_iter().rev() {
         let loc = cond.loc;
+        let row_key = row_key.unwrap_or(undefined(loc));
         key = RawExpr {
             loc,
             kind: RawKind::Cond {
                 test: Box::new(cond.clone()),
-                yes: Box::new(RawExpr {
-                    loc,
-                    kind: RawKind::Lit(crate::ir::Literal::Undefined),
-                }),
+                yes: Box::new(row_key),
                 no: Box::new(key),
             },
         };
         body = vec![Node::If {
             cond: Expr::Raw(cond),
-            then: Vec::new(),
+            then,
             else_: body,
             and: false,
         }];
@@ -2366,17 +2560,63 @@ fn read_list(r: &mut Reader<'_, '_>, e: &js_ast::Expr, call: &js_ast::E::Call) -
         r.render_props.truncate(nr);
         return shape(r, &why, arrow);
     }
-    Some(Node::For {
+    let list = Node::For {
         source,
         item,
         index,
         key: Expr::Raw(key),
         body,
+    };
+    if !guarded {
+        return Some(list);
+    }
+    Some(Node::If {
+        cond: not_nullish(&guard_source),
+        then: vec![list],
+        else_: Vec::new(),
+        and: false,
     })
 }
 
+/// `if (cond) return value;` / `if (cond) { return value; }` with no `else`: `Some(None)` when it returns nothing
+/// (`return;`, `null`, `undefined`, `false`), `Some(Some(v))` when it returns a row (`is_list_body`), `None` otherwise.
+fn early_return(i: &js_ast::S::If) -> Option<Option<js_ast::Expr>> {
+    if i.no.is_some() {
+        return None;
+    }
+    let ret = match &i.yes.data {
+        S::SBlock(b) => match b.stmts.slice() {
+            [only] => only,
+            _ => return None,
+        },
+        _ => &i.yes,
+    };
+    let S::SReturn(ret) = &ret.data else {
+        return None;
+    };
+    match ret.value {
+        None => Some(None),
+        Some(v) if is_nothing(&v) => Some(None),
+        Some(v) if is_list_body(&v) => Some(Some(v)),
+        Some(_) => None,
+    }
+}
+
+/// An identifier or a `.member` chain over one with no `?.` in it.
+fn plain_path(e: &js_ast::Expr) -> bool {
+    match &e.data {
+        E::EIdentifier(_) | E::EImportIdentifier(_) => true,
+        E::EDot(d) => d.optional_chain.is_none() && plain_path(&d.target),
+        _ => false,
+    }
+}
+
 /// F562: the accepted forms, named by every `list-shape` refusal.
-const LIST_FORMS: &str = "write the callback as `(item, index?) => <jsx/>` (the item may be a flat `{ a, b: x }` or `[a, , b]` pattern), or as a block of `const name = value;` and `if (cond) return null;` statements before one `return <jsx/>`";
+const LIST_FORMS: &str = "write the callback as `(item, index?) => <jsx/>` (the item may be a flat `{ a, b: x }` or `[a, , b]` pattern), or as a block of `const name = value;`, `if (cond) return <jsx/>;` and `if (cond) return null;` statements before one `return <jsx/>` (or `return null`)";
+
+/// F623: the refusal of an early return that is not one of the two forms.
+const EARLY_RETURN: &str =
+    "an early return other than `if (cond) return <jsx/>;` or `if (cond) return null;` (no `else`)";
 
 /// How a destructured item name reads off the item.
 enum Access {
@@ -2583,19 +2823,7 @@ fn row_stmt_problem(
             {
                 return Some(format!("the row const `{name}` holds JSX"));
             }
-            let hook = |n: &[u8]| {
-                n == b"use"
-                    || (n.starts_with(b"use") && n.get(3).is_some_and(u8::is_ascii_uppercase))
-            };
-            if w.calls.iter().any(|c| match &c.data {
-                E::ECall(c) => match &c.target.data {
-                    E::EIdentifier(id) => hook(r.names.name(id.ref_).as_bytes()),
-                    E::EImportIdentifier(id) => hook(r.names.name(id.ref_).as_bytes()),
-                    E::EDot(d) => hook(d.name.slice()),
-                    _ => false,
-                },
-                _ => false,
-            }) {
+            if calls_hook(r, &w) {
                 return Some(format!("the row const `{name}` calls a hook"));
             }
             // a read of a const declared further down is a TDZ error in React
@@ -2614,27 +2842,13 @@ fn row_stmt_problem(
             }
             None
         }
-        S::SIf(i) => {
-            let nothing = |s: &js_ast::Stmt| match &s.data {
-                S::SReturn(ret) => match &ret.value {
-                    None => true,
-                    Some(v) => matches!(v.data, E::ENull(_) | E::EUndefined(_)),
-                },
-                _ => false,
-            };
-            let returns_nothing = match &i.yes.data {
-                S::SBlock(b) => matches!(b.stmts.slice(), [only] if nothing(only)),
-                _ => nothing(&i.yes),
-            };
-            if i.no.is_none() && returns_nothing {
-                None
-            } else {
-                Some("an early return other than `if (cond) return null;`".into())
-            }
-        }
-        S::SReturn(_) => Some("an early return other than `if (cond) return null;`".into()),
+        S::SIf(i) => match early_return(i) {
+            Some(_) => None,
+            None => Some(EARLY_RETURN.into()),
+        },
+        S::SReturn(_) => Some(EARLY_RETURN.into()),
         _ => Some(
-            "a row statement other than `const name = value;` or `if (cond) return null;`".into(),
+            "a row statement other than `const name = value;`, `if (cond) return <jsx/>;` or `if (cond) return null;`".into(),
         ),
     }
 }

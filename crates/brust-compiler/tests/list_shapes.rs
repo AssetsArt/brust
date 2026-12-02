@@ -171,8 +171,9 @@ fn each_unsupported_shape_says_which() {
             "declares several names",
         ),
         (
-            "rows.map((r: any) => { if (r.x) return <i key={r.id}>x</i>; return <li key={r.id}>{r.a}</li> })",
-            "an early return other than `if (cond) return null;`",
+            // F623: an early return of a row is an arm now; an early return of a value is not
+            "rows.map((r: any) => { if (r.x) return r.a; return <li key={r.id}>{r.a}</li> })",
+            "an early return other than `if (cond) return <jsx/>;` or `if (cond) return null;`",
         ),
         (
             "rows.map((r: any) => { if (r.x) { return null } else { console.log(r) } return <li key={r.id}>{r.a}</li> })",

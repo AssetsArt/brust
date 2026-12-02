@@ -673,6 +673,18 @@ fn read_function_as(
             "rename the inner name, or keep this component in React",
         ));
     }
+    // F623: a body const that holds markup is read in place where it is a child; a read that was not (a list around it
+    // declares a name the markup reads) would be an element printed as a value.
+    if let Some((name, loc)) = reader.names.markup_const_problem() {
+        ir.diagnostics.push(Diagnostic::fallback(
+            "jsx-const-child",
+            format!(
+                "`{name}` holds JSX and is read as a child inside a list (or a render prop) that declares a name the JSX reads"
+            ),
+            loc,
+            "rename the inner name, render the element inline, or keep this component in React",
+        ));
+    }
     if let Some((loc, name, code, what)) = reader.names.prop_read_problem.borrow().clone() {
         ir.diagnostics.push(Diagnostic::fallback(
             code,
@@ -1493,7 +1505,7 @@ pub fn debug_first_slot(parsed: &Parsed) -> Option<RawExpr> {
             .properties
             .iter()
             .find_map(|p| match p.key.map(|k| k.data) {
-                Some(E::EString(s)) if s.slice8() == b"children" => p.value,
+                Some(E::EString(s)) if crate::analyze::expr::estring(&s) == "children" => p.value,
                 _ => None,
             })?;
         let slot = match &children.data {

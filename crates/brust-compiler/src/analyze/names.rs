@@ -172,6 +172,21 @@ pub struct NameTable<'a> {
     /// F562 D4: the first read of a bound name that would change meaning once the expression stands in for it
     /// (location, message, `Bound::depth` of the name): the list that bound it refuses (`list-shape`).
     pub bound_problem: std::cell::RefCell<Option<(u32, String, usize)>>,
+    /// F623: body consts that hold markup and are read only as children (`jsx::markup_const`), by symbol key.
+    markup_consts: HashMap<u32, MarkupConst>,
+}
+
+/// F623: `const name = <markup>` of a component body, read where it is a child as the initializer itself.
+pub struct MarkupConst {
+    pub name: String,
+    pub init: js_ast::Expr,
+    pub loc: u32,
+    /// Where the body reads the name (the start of each identifier): every one must be read in place.
+    pub reads: Vec<i32>,
+    /// Every name the initializer reads, as printed: a list that declares one of them around a read hides it.
+    pub names: Vec<String>,
+    /// The reads read in place so far.
+    pub inlined: std::cell::RefCell<Vec<i32>>,
 }
 
 /// F562 D1: what a list-row name stands for. A read of the symbol IS `expr` (resolved by symbol, not by spelling);
@@ -551,6 +566,7 @@ impl<'a> NameTable<'a> {
             scope_token_escape: std::cell::Cell::new(None),
             bound: HashMap::new(),
             bound_problem: std::cell::RefCell::new(None),
+            markup_consts: HashMap::new(),
         };
         table.contexts = crate::analyze::context::scan(&table, ast);
         table.collections = crate::analyze::collection::scan(&table, ast);
@@ -1511,6 +1527,33 @@ impl<'a> NameTable<'a> {
         let k = self.key(r);
         self.printed.insert(k, b.text.clone());
         self.bound.insert(k, b);
+    }
+
+    /// F623: `r` is a body const that holds markup, read only as a child.
+    pub fn bind_markup_const(&mut self, r: js_ast::Ref, c: MarkupConst) {
+        self.markup_consts.insert(self.key(r), c);
+    }
+
+    pub fn markup_const(&self, r: js_ast::Ref) -> Option<&MarkupConst> {
+        if self.markup_consts.is_empty() {
+            return None;
+        }
+        self.markup_consts.get(&self.key(r))
+    }
+
+    /// F623: the first markup const with a read that was not read in place (name, location of its initializer).
+    pub fn markup_const_problem(&self) -> Option<(String, u32)> {
+        let mut bad: Vec<(u32, String)> = self
+            .markup_consts
+            .values()
+            .filter(|c| {
+                let done = c.inlined.borrow();
+                c.reads.iter().any(|at| !done.contains(at))
+            })
+            .map(|c| (c.loc, c.name.clone()))
+            .collect();
+        bad.sort();
+        bad.into_iter().next().map(|(loc, name)| (name, loc))
     }
 
     /// The expression `r` is bound to, if any.
