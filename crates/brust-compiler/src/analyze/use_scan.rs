@@ -171,7 +171,7 @@ fn is_data(e: &js_ast::Expr, depth: u32) -> bool {
             matches!(p.kind, js_ast::G::PropertyKind::Normal)
                 && !p.flags.contains(js_ast::flags::Property::IsComputed)
                 && !p.flags.contains(js_ast::flags::Property::IsMethod)
-                && matches!(p.key.as_ref().map(|k| &k.data), Some(E::EString(s)) if s.slice8() != b"__proto__")
+                && matches!(p.key.as_ref().map(|k| &k.data), Some(E::EString(s)) if crate::analyze::expr::estring(s) != "__proto__")
                 && p.value.as_ref().is_some_and(|v| is_data(v, depth + 1))
         }),
         _ => false,
@@ -206,7 +206,7 @@ impl Scan<'_, '_> {
                 .rev()
                 .find(|p| {
                     p.key.as_ref().is_some_and(
-                        |k| matches!(&k.data, E::EString(k) if k.slice8() == d.name.slice()),
+                        |k| matches!(&k.data, E::EString(k) if crate::analyze::expr::estring(k).as_bytes() == d.name.slice()),
                     )
                 })
                 .and_then(|p| p.value)

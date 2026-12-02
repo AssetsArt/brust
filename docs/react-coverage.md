@@ -8,12 +8,12 @@ Expected tiers come from the design spec (§3 tier table, §4.3 hook table, §8.
 
 | Category | Rows | static | native | react | error | compile error | build failed | ⚠ |
 |---|---|---|---|---|---|---|---|---|
-| A JSX basics | 71 | 46 | 16 | 9 | 0 | 0 | 0 | 0 |
+| A JSX basics | 76 | 51 | 16 | 9 | 0 | 0 | 0 | 0 |
 | B Composition | 246 | 131 | 20 | 95 | 0 | 0 | 0 | 0 |
 | C Hooks | 253 | 86 | 80 | 87 | 0 | 0 | 0 | 0 |
 | D API surface | 33 | 13 | 1 | 19 | 0 | 0 | 0 | 0 |
 | E v2 specifics | 82 | 36 | 16 | 26 | 3 | 1 | 0 | 0 |
-| **Total** | 685 | 312 | 133 | 236 | 3 | 1 | 0 | 0 |
+| **Total** | 690 | 317 | 133 | 236 | 3 | 1 | 0 | 0 |
 
 ## Raw HTML (`dangerouslySetInnerHTML`)
 
@@ -51,6 +51,11 @@ Every attribute whose name starts with `x-` written in component JSX is reserved
 | a-list-block-const | .map with a block body of row consts (`const t = …; return <li/>`) | static | static | 0 | ok | 0 | — | F562 D3: each const reads as its initialiser where it is read |
 | a-list-block-const-helper | a row const that calls an imported helper, read twice | static | static | precompute | ok | 0 | — | F562 D6: one job slot per read, each calling the helper |
 | a-list-block-early-null | .map with `if (cond) return null;` before the row | static | static | 0 | ok | 0 | — | F562 D5: the conditional-arm form (`cond ? null : <li/>`) |
+| a-list-block-early-row | .map with rows returned early (`if (cond) return <li/>;`) and a last `return null` | static | static | 0 | ok | 0 | — | F623 S3: each early return is an arm of one condition (`c1 ? <a/> : c2 ? <b/> : null`) |
+| a-list-optional-map | `path?.map(…)` over a plain path | static | static | 0 | ok | 0 | — | F623 S4: the list under the path not being nullish |
+| a-list-under-condition | a list as the arm of `&&` and of a ternary | static | static | 0 | ok | 0 | — | F623 S1: a list call whose callback holds JSX is markup, so it may be an arm |
+| a-cond-nested-arm | a child condition whose arm is a condition (`icon ?? (c ? <a/> : <b/>)`, `a ? a : c ? <x/> : <y/>`) | static | static | 0 | ok | 0 | — | F623 S1: the arms of a child condition are read as children again |
+| a-jsx-const-child-body | a body const holding JSX read as `{content}` in two return branches | static | static | 0 | ok | 0 | — | F623 S2: a const read only as a child is read as its initializer where it is read |
 | a-list-param-default | a default in the item pattern stays React | react | react | ssr | ok | 4.5 | fallback:list-shape | F562 D2: list-shape names the default value |
 | a-list-block-const-jsx | a row const holding JSX stays React | react | react | ssr | ok | 4.5 | fallback:list-shape | F562 D4 (a): list-shape names the const |
 | a-list-block-const-shadow | a row const read inside a nested list whose item hides a name it reads stays React | react | react | ssr | ok | 4.5 | fallback:list-shape | F562 D4 (c): the inner `r` would capture the `r` of `r.t` |

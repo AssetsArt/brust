@@ -52,7 +52,7 @@
       "measuredRows": 30,
       "analysisOnlyRows": 0,
       "appComponents": 112,
-      "libraryComponents": 204
+      "libraryComponents": 205
     },
     {
       "blocker": "fallback:island-prop",
@@ -79,7 +79,7 @@
       "measuredRows": 7,
       "analysisOnlyRows": 0,
       "appComponents": 8,
-      "libraryComponents": 33
+      "libraryComponents": 32
     },
     {
       "blocker": "fallback:context-island",
@@ -322,7 +322,7 @@
       "measuredRows": 0,
       "analysisOnlyRows": 0,
       "appComponents": 0,
-      "libraryComponents": 185
+      "libraryComponents": 186
     },
     {
       "blocker": "Context.Provider / *Provider",

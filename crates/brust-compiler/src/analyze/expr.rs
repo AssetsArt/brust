@@ -676,6 +676,12 @@ impl<'r, 'a> Reader<'r, 'a> {
         if self.names.rest_escape.get().is_none() && w.used.iter().any(|r| self.names.is_rest(*r)) {
             self.names.rest_escape.set(Some(loc));
         }
+        // F623: a markup const is read in place as a child and is not a value of the chunk.
+        if self.names.markup_escape.get().is_none()
+            && w.used.iter().any(|r| self.names.markup_const(*r).is_some())
+        {
+            self.names.markup_escape.set(Some(loc));
+        }
         // A context local (`const c = useContext(Ctx)`) is not a value in the chunk: `c.field` is read as a hidden prop
         // by the structured reader only. Printed as written it would be an undefined name (R34.103).
         if self.names.scope_token_escape.get().is_none()

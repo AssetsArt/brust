@@ -526,7 +526,11 @@ fn unsupported_list_shapes_say_why() {
         ),
         // F562: a flat item pattern is a list now; a default in it is not
         ("xs.map(({ id = 1 }: any) => <i key={id}>y</i>)", "default"),
-        ("xs?.map((x: any) => <i key={x.id}>y</i>)", "?.map"),
+        // F623: `path?.map(…)` is a list now; a longer optional chain is not
+        (
+            "xs?.ys.map((x: any) => <i key={x.id}>y</i>)",
+            "an optional `.map`",
+        ),
         (
             "Array.from(new Set(xs), (x: any) => <i key={x}>y</i>)",
             "Array.from",

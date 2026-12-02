@@ -848,6 +848,16 @@ fn read_stmts(
                     );
                     continue;
                 }
+                // F623: a const that holds markup and is read only as a child is read where it is read.
+                if out.inline.stack.is_empty()
+                    && let [decl] = local.decls.as_slice()
+                    && let (B::BIdentifier(id), Some(value)) = (decl.binding.data, &decl.value)
+                    && let Some(c) =
+                        crate::analyze::jsx::markup_const(r, id.r#ref, value, &stmts[i + 1..])
+                {
+                    r.names.bind_markup_const(id.r#ref, c);
+                    continue;
+                }
                 for decl in local.decls.iter() {
                     read_decl(r, out, m, decl, loc, &stmts[..i]);
                 }
