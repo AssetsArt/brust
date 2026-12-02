@@ -25,6 +25,7 @@ const REFUSAL = '[brust] manifest: manifest version 2 unsupported (want 3): rebu
 export async function releaseNotesLoader(): Promise<ReleaseNotesData> {
   return {
     toc: [
+      { id: 'alpha-67', title: '2.0.0-alpha.67' },
       { id: 'alpha-66', title: '2.0.0-alpha.66' },
       { id: 'alpha-65', title: '2.0.0-alpha.65' },
       { id: 'alpha-64', title: '2.0.0-alpha.64' },
@@ -97,6 +98,38 @@ export default function ReleaseNotes({ blocks }: ReleaseNotesData) {
     <section style={{ display: 'contents' }}>
       <h1>Release notes</h1>
       <Lead>What changed in each published version of brust, newest first. Packages are published under <code>@brust/*</code> with the version shown.</Lead>
+
+      <h2 id="alpha-67">2.0.0-alpha.67 · 2 December 2026</h2>
+      {/* source: the pull request merged after v2.0.0-alpha.66: #556 (ledger F623, F624) */}
+      <p>This version reads four ordinary ways of writing JSX children that used to turn a whole component into a React island. A component that uses them now stays static or native, and its output is the same as React&rsquo;s. Nothing that compiled before compiles to a lower tier.</p>
+
+      <h3>New</h3>
+      <ul>
+        {/* source: PR #556 (F623 S1); crates/brust-compiler/src/analyze/jsx.rs (is_markup, read_child); crates/brust-compiler/tests/markup_shapes.rs; battery rows a-cond-nested-arm, a-list-under-condition (served == React) */}
+        <li>
+          <strong>The arm of a child condition may be a condition or a list (#556).</strong> <code>{'{icon ?? (item.logo ? <img …/> : <Icon …/>)}'}</code>, <code>{'{a ? a : b ? <X/> : <Y/>}'}</code>, <code>{'{items && items.map(…)}'}</code> and <code>{'{open ? items.map(…) : null}'}</code> are read as markup. Before, each of them made the component render with React (<code>jsx-expression</code>).
+        </li>
+        {/* source: PR #556 (F623 S2); crates/brust-compiler/src/analyze/jsx.rs (markup_const, markup_const_read); crates/brust-compiler/src/analyze/hooks.rs (read_stmts); crates/brust-compiler/tests/markup_shapes.rs; battery row a-jsx-const-child-body */}
+        <li>
+          <strong>A <code>const</code> that holds JSX can be used as a child (#556).</strong> <code>{'const content = <>…</>'}</code> in a component body (an element, a fragment, a condition or a list of JSX), read as <code>{'{content}'}</code> in one or several places, is read where it is used. A const that is also passed as a prop, tested, put in an array, or read inside a list whose item hides a name the JSX reads keeps the component rendering with React (<code>jsx-const-child</code>), as before.
+        </li>
+        {/* source: PR #556 (F623 S3); crates/brust-compiler/src/analyze/jsx.rs (read_list, early_return); crates/brust-compiler/tests/markup_shapes.rs, tests/list_shapes.rs; battery row a-list-block-early-row */}
+        <li>
+          <strong>A <code>.map</code> callback may return its rows early (#556).</strong> <code>{'if (cond) return <li key={…}/>;'}</code> statements before the last <code>return</code> are the arms of one condition, and the last statement may be <code>return null</code>. An early return with an <code>else</code>, one that returns a value that is not JSX or <code>null</code>, or one that reads a row const declared after it still renders with React (<code>list-shape</code>).
+        </li>
+        {/* source: PR #556 (F623 S4); crates/brust-compiler/src/analyze/jsx.rs (read_list: guarded, plain_path); crates/brust-compiler/tests/markup_shapes.rs, tests/jsx_reader.rs; battery row a-list-optional-map */}
+        <li>
+          <strong><code>path?.map(…)</code> is a list (#556).</strong> When what is left of <code>?.map</code> is a plain path (<code>props.items</code>, <code>bar.groups</code>), the list renders when the path is not <code>null</code> or <code>undefined</code>. A longer optional chain (<code>a?.items.map(…)</code>) still renders with React.
+        </li>
+      </ul>
+
+      <h3>Fixed</h3>
+      <ul>
+        {/* source: PR #556 (F624); crates/brust-compiler/src/analyze/use_scan.rs (is_data, reads_literal), analyze/jsx.rs, analyze/component.rs (object keys read with estring); crates/brust-compiler/tests/markup_shapes.rs (a_non_ascii_object_key_is_read_as_a_string) */}
+        <li>
+          <strong>An object key that is not ASCII is compared as the text it is (#556).</strong> The compiler compared such a key (<code>{"{ 'ชื่อ': … }"}</code>) with the names it looks for (<code>__proto__</code>, <code>children</code>, a member name) as raw bytes of another encoding. No wrong output is known from it; a debug build of brust stopped on an assertion there.
+        </li>
+      </ul>
 
       <h2 id="alpha-66">2.0.0-alpha.66 · 25 November 2026</h2>
       {/* source: the pull requests merged after v2.0.0-alpha.65: #552–#554 (ledger F619–F622) */}
