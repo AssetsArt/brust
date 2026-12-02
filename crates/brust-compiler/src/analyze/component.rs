@@ -679,7 +679,7 @@ fn read_function_as(
         ir.diagnostics.push(Diagnostic::fallback(
             "jsx-const-child",
             format!(
-                "`{name}` holds JSX and is read as a child inside a list (or a render prop) that declares a name the JSX reads"
+                "{name} holds JSX and one of its reads is not read as a child in place: a list or a render prop around it declares a name the JSX reads, or a function printed as written reads it"
             ),
             loc,
             "rename the inner name, render the element inline, or keep this component in React",

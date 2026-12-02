@@ -250,3 +250,47 @@ fn a_non_ascii_object_key_is_read_as_a_string() {
     let (_, _, html) = page(src, serde_json::json!({ "k": "v" }));
     assert!(html.contains("data-a=\"p\""), "{html}");
 }
+
+/// Review F1: a render prop whose body is not used as a template (it needs a handler) stays the arrow as written, which
+/// reads the const as a value: the reads its dropped body noted must not count as read in place.
+#[test]
+fn a_markup_const_read_by_a_render_prop_that_stays_code_is_refused() {
+    for body in [
+        "<Comp render={() => <i onClick={() => setN(1)}>{content}</i>} />",
+        "<Comp>{() => <i onClick={() => setN(1)}>{content}</i>}</Comp>",
+    ] {
+        let src = format!(
+            "import {{ useState }} from 'react'
+            function Comp({{ render, children }}: any) {{ return <p>{{render ? render() : children()}}</p> }}
+            export default function F({{ title }}: any) {{
+                const [n, setN] = useState(0)
+                const content = <b>{{title}}{{n}}</b>
+                return {body}
+            }}"
+        );
+        let (tier, rules, _) = page(&src, serde_json::json!({ "title": "t" }));
+        assert!(
+            matches!(tier, Tier::React { .. }),
+            "{body}: {tier:?} {rules:?}"
+        );
+        // JSX in an arrow that stays code is already a refusal of its own; the const must never be the reason it is not.
+        assert!(
+            rules
+                .iter()
+                .any(|r| r == "jsx-outside-render" || r == "jsx-const-child"),
+            "{body}: {rules:?}"
+        );
+    }
+}
+
+#[test]
+fn an_early_row_that_reads_a_const_declared_after_it_is_refused() {
+    let src = "export default function F({ order }: any) { return <p>{order.map((tool: string) => {
+        if (tool === 'a') return <i key={tool}>{up}</i>
+        const up = tool.toUpperCase()
+        return <b key={tool}>{up}</b>
+    })}</p> }";
+    let (tier, rules, _) = page(src, serde_json::json!({ "order": [] }));
+    assert!(matches!(tier, Tier::React { .. }), "{rules:?}");
+    assert!(rules.iter().any(|r| r == "list-shape"), "{rules:?}");
+}

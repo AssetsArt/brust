@@ -174,6 +174,11 @@ pub struct NameTable<'a> {
     pub bound_problem: std::cell::RefCell<Option<(u32, String, usize)>>,
     /// F623: body consts that hold markup and are read only as children (`jsx::markup_const`), by symbol key.
     markup_consts: HashMap<u32, MarkupConst>,
+    /// F623: the reads of markup consts read in place so far (symbol key, where), in reading order: a reader that
+    /// drops what it read (a render prop whose body is not clean) drops its tail (`markup_mark` / `markup_rollback`).
+    markup_inlined: std::cell::RefCell<Vec<(u32, i32)>>,
+    /// F623: code printed as written reads a markup const, which is not a value of the chunk (location).
+    pub markup_escape: std::cell::Cell<Option<u32>>,
 }
 
 /// F623: `const name = <markup>` of a component body, read where it is a child as the initializer itself.
@@ -185,8 +190,6 @@ pub struct MarkupConst {
     pub reads: Vec<i32>,
     /// Every name the initializer reads, as printed: a list that declares one of them around a read hides it.
     pub names: Vec<String>,
-    /// The reads read in place so far.
-    pub inlined: std::cell::RefCell<Vec<i32>>,
 }
 
 /// F562 D1: what a list-row name stands for. A read of the symbol IS `expr` (resolved by symbol, not by spelling);
@@ -567,6 +570,8 @@ impl<'a> NameTable<'a> {
             bound: HashMap::new(),
             bound_problem: std::cell::RefCell::new(None),
             markup_consts: HashMap::new(),
+            markup_inlined: std::cell::RefCell::new(Vec::new()),
+            markup_escape: std::cell::Cell::new(None),
         };
         table.contexts = crate::analyze::context::scan(&table, ast);
         table.collections = crate::analyze::collection::scan(&table, ast);
@@ -1541,19 +1546,36 @@ impl<'a> NameTable<'a> {
         self.markup_consts.get(&self.key(r))
     }
 
-    /// F623: the first markup const with a read that was not read in place (name, location of its initializer).
-    pub fn markup_const_problem(&self) -> Option<(String, u32)> {
-        let mut bad: Vec<(u32, String)> = self
-            .markup_consts
-            .values()
-            .filter(|c| {
-                let done = c.inlined.borrow();
-                c.reads.iter().any(|at| !done.contains(at))
-            })
-            .map(|c| (c.loc, c.name.clone()))
+    /// F623: the read of the markup const `r` at `at` was read in place.
+    pub fn note_markup_read(&self, r: js_ast::Ref, at: i32) {
+        self.markup_inlined.borrow_mut().push((self.key(r), at));
+    }
+
+    pub fn markup_mark(&self) -> usize {
+        self.markup_inlined.borrow().len()
+    }
+
+    /// Forgets the reads noted since `mark`: what read them was dropped.
+    pub fn markup_rollback(&self, mark: usize) {
+        self.markup_inlined.borrow_mut().truncate(mark);
+    }
+
+    /// F623: the first markup const with a read that was not read in place, or read by code printed as written (name,
+    /// location). The consts are this component's: the table is emptied, so the next component starts clean.
+    pub fn markup_const_problem(&mut self) -> Option<(String, u32)> {
+        let consts = std::mem::take(&mut self.markup_consts);
+        let done = std::mem::take(&mut *self.markup_inlined.borrow_mut());
+        let escape = self.markup_escape.take();
+        let mut bad: Vec<(u32, String)> = consts
+            .iter()
+            .filter(|(k, c)| c.reads.iter().any(|at| !done.contains(&(**k, *at))))
+            .map(|(_, c)| (c.loc, c.name.clone()))
             .collect();
         bad.sort();
-        bad.into_iter().next().map(|(loc, name)| (name, loc))
+        bad.into_iter()
+            .next()
+            .map(|(loc, name)| (name, loc))
+            .or(escape.map(|loc| ("a const".to_string(), loc)))
     }
 
     /// The expression `r` is bound to, if any.

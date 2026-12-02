@@ -1057,6 +1057,7 @@ fn read_render_arrow(
     let (diags, handlers) = (r.diagnostics.len(), r.pending_handlers.len());
     let (provides, renders) = (r.provides.len(), r.render_props.len());
     let hoisted = r.hoisted_calls.clone();
+    let markup = r.names.markup_mark();
     for (_, b) in &params {
         r.names.mark_loop_binding(*b);
         r.loop_scope.push(r.names.name(*b));
@@ -1078,6 +1079,11 @@ fn read_render_arrow(
     r.provides.truncate(provides);
     r.render_props.truncate(renders);
     r.hoisted_calls = hoisted;
+    // F623: a body that is not used keeps its markup const reads unread: the prop stays the arrow as written, which
+    // reads the const as a value (refused at the component's end).
+    if !clean {
+        r.names.markup_rollback(markup);
+    }
     clean.then(|| crate::ir::RenderProp {
         loc,
         key: key.to_string(),
@@ -2063,7 +2069,6 @@ pub(crate) fn markup_const(
         loc: loc_of(init),
         reads,
         names,
-        inlined: Default::default(),
     })
 }
 
@@ -2099,8 +2104,9 @@ fn markup_const_read(r: &Reader<'_, '_>, e: &js_ast::Expr) -> Option<js_ast::Exp
     if c.names.iter().any(|n| r.loop_scope.contains(n)) {
         return None;
     }
-    c.inlined.borrow_mut().push(e.loc.start);
-    Some(c.init)
+    let init = c.init;
+    r.names.note_markup_read(id.ref_, e.loc.start);
+    Some(init)
 }
 
 /// A call of `use` or `useX` among the calls of `w`.
@@ -2392,9 +2398,39 @@ fn read_list(r: &mut Reader<'_, '_>, e: &js_ast::Expr, call: &js_ast::E::Call) -
             _ => None,
         })
         .collect();
-    for st in prefix {
+    for (at, st) in prefix.iter().enumerate() {
         if let Some(why) = row_stmt_problem(r, st, &row_consts[..]) {
             return shape(r, &why, arrow);
+        }
+        // F623: an early return (its test or its row) that reads a const declared further down is a TDZ error in React
+        // when that branch runs; brust reads the const where it is bound, which is after this statement.
+        if let S::SIf(_) = &st.data {
+            let later: Vec<js_ast::Ref> = prefix[at + 1..]
+                .iter()
+                .filter_map(|s| match &s.data {
+                    S::SLocal(l) => l
+                        .decls
+                        .as_slice()
+                        .first()
+                        .and_then(|d| match d.binding.data {
+                            B::BIdentifier(id) => Some(id.r#ref),
+                            _ => None,
+                        }),
+                    _ => None,
+                })
+                .collect();
+            let mut w = crate::analyze::expr::Walk::default();
+            w.stmts(std::slice::from_ref(st));
+            if let Some(l) = later
+                .iter()
+                .find(|c| w.used.iter().any(|u| r.names.same(*u, **c)))
+            {
+                let why = format!(
+                    "an early return reads the row const `{}`, declared after it",
+                    r.names.name(*l)
+                );
+                return shape(r, &why, arrow);
+            }
         }
     }
 
