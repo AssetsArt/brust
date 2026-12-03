@@ -19,7 +19,10 @@ jobs:
         include:
           - { runner: macos-latest,  target: aarch64-apple-darwin,       napi_extra: "" }
           - { runner: macos-latest,  target: x86_64-apple-darwin,        napi_extra: "" }
-          - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu,   napi_extra: "" }
+          # F626: this leg compiles its C (mimalloc, aws-lc) with the runner's own gcc, so the image decides the
+          # instruction set. ubuntu-26.04's gcc emits BMI2/LZCNT by default and the addon then dies with SIGILL at
+          # load on any x86-64 CPU older than Haswell. Pinned image + explicit baseline flags + the guard step below.
+          - { runner: ubuntu-24.04,  target: x86_64-unknown-linux-gnu,   napi_extra: "", x64_baseline: true }
           - { runner: ubuntu-latest, target: aarch64-unknown-linux-gnu,  napi_extra: "--cross-compile", setup_zig: true }
           - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl,  napi_extra: "--cross-compile", setup_zig: true }
           - { runner: ubuntu-latest, target: aarch64-unknown-linux-musl, napi_extra: "--cross-compile", setup_zig: true }
@@ -44,8 +47,28 @@ jobs:
       - name: Install cargo-zigbuild (cross legs)
         if: matrix.setup_zig
         run: cargo install --locked cargo-zigbuild
+      - name: x86-64 baseline C flags (host-gcc leg)
+        if: matrix.x64_baseline
+        run: echo "CFLAGS_x86_64_unknown_linux_gnu=-march=x86-64 -mtune=generic" >> "$GITHUB_ENV"
       - name: napi build (release)
         run: cd packages/brust && bun run build:target --target ${{ matrix.target }} ${{ matrix.napi_extra }}
+      # F626: the allocator runs in the module's load-time constructors and has no runtime CPU dispatch, so one
+      # instruction above the x86-64 baseline there is a load-time SIGILL. (tzcnt is absent on purpose: old CPUs
+      # execute it as bsf.) Crypto is not checked: it carries AVX2/AVX-512 paths behind runtime detection.
+      - name: x86-64 baseline guard (host-gcc leg)
+        if: matrix.x64_baseline
+        run: |
+          objdump -d --no-show-raw-insn packages/brust/native/brust.linux-x64-gnu.node | awk '
+            /^[0-9a-f]+ <.*>:$/ { fn = $2; next }
+            fn ~ /^<_?mi_/ {
+              n++
+              if ($2 ~ /^(v[a-z0-9]+|shlx|shrx|sarx|rorx|mulx|pdep|pext|bzhi|andn|blsr|blsi|blsmsk|lzcnt)[a-z]?$/) { if (b++ < 5) print "  " fn " " $0 }
+            }
+            END {
+              if (n < 1000) { print "baseline guard: found no allocator code to check (" n+0 " instructions)"; exit 1 }
+              if (b) { print "baseline guard: " b " instructions newer than the x86-64 baseline"; exit 1 }
+              print "baseline guard: ok (" n " allocator instructions, all x86-64 baseline)"
+            }'
       - uses: actions/upload-artifact@v4
         with: { name: "bindings-${{ matrix.target }}", path: packages/brust/native/brust.*.node, if-no-files-found: error }
   build-core-cf:
