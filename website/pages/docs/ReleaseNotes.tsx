@@ -25,6 +25,7 @@ const REFUSAL = '[brust] manifest: manifest version 2 unsupported (want 3): rebu
 export async function releaseNotesLoader(): Promise<ReleaseNotesData> {
   return {
     toc: [
+      { id: 'alpha-68', title: '2.0.0-alpha.68' },
       { id: 'alpha-67', title: '2.0.0-alpha.67' },
       { id: 'alpha-66', title: '2.0.0-alpha.66' },
       { id: 'alpha-65', title: '2.0.0-alpha.65' },
@@ -98,6 +99,18 @@ export default function ReleaseNotes({ blocks }: ReleaseNotesData) {
     <section style={{ display: 'contents' }}>
       <h1>Release notes</h1>
       <Lead>What changed in each published version of brust, newest first. Packages are published under <code>@brust/*</code> with the version shown.</Lead>
+
+      <h2 id="alpha-68">2.0.0-alpha.68 · 3 December 2026</h2>
+      {/* source: the pull request merged after v2.0.0-alpha.67: #558 (ledger F626) */}
+      <p>This version fixes one crash: brust did not start on Linux x64 machines with a CPU older than Intel Haswell (2013). Upgrade if you build or run on such a machine. Nothing else changed, and no app code needs to change.</p>
+
+      <h3>Fixed</h3>
+      <ul>
+        {/* source: PR #558 (F626); .github/workflows/release.yml (the x86_64-unknown-linux-gnu leg: pinned image, baseline C flags, baseline guard step). Measured on the published addons: alpha.38 has no post-baseline instruction in allocator code, alpha.39 to alpha.67 do; the rebuilt addon has none and loads on a CPU without BMI2. */}
+        <li>
+          <strong>brust starts again on Linux x64 CPUs without BMI2 (#558).</strong> From <code>2.0.0-alpha.39</code> to <code>2.0.0-alpha.67</code>, every <code>brust</code> command on glibc Linux x64 stopped with <code>Illegal instruction</code> (<code>SIGILL</code>, exit code 132) while loading <code>@brust/native-linux-x64-gnu</code> when the CPU has no BMI2 instructions, for example an Intel CPU older than Haswell. The package was built with a compiler that used those instructions by default. It is now built for the plain x86-64 instruction set, as it was up to <code>2.0.0-alpha.38</code>, and the release build fails if that changes again. The other platform packages are built the same way as before.
+        </li>
+      </ul>
 
       <h2 id="alpha-67">2.0.0-alpha.67 · 2 December 2026</h2>
       {/* source: the pull request merged after v2.0.0-alpha.66: #556 (ledger F623, F624) */}
