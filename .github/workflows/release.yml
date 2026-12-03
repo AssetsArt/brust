@@ -121,7 +121,7 @@ jobs:
           set -e
           PLATS=$(bun -e "console.log(require('./scripts/release-files.ts').PLATS.join(' '))")
           bun scripts/core-cf-check.ts npm/core-cf --pack --versions crates/brust-wasm/Cargo.toml
-          for d in packages/runtime-dom $(printf 'npm/%s ' $PLATS) npm/core-cf packages/brust packages/cache-redis packages/cache-cloudflare packages/create-app; do (cd "$d" && bun publish --dry-run --access public); done
+          for d in packages/runtime-dom $(printf 'npm/%s ' $PLATS) npm/core-cf packages/brust packages/cache-redis packages/cache-cloudflare packages/create-app; do (cd "$d" && bun publish --dry-run --access public --tag dry-run); done   # a tag is mandatory for a prerelease version (bun refuses to let it become "latest"); the real job passes its own
           cd packages/brust && bun pm pack --destination /tmp/pack && tar -xOf /tmp/pack/*.tgz package/package.json > /tmp/packed.json
           ! grep -q 'workspace:' /tmp/packed.json || { echo 'packed @brust/core still contains workspace: deps'; exit 1; }
           grep -c '"@brust/native-' /tmp/packed.json | grep -qx 7
